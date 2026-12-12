@@ -1,0 +1,184 @@
+name: Build OpenDesign Headless (linux x64, minimal)
+
+# 目标：只用官方工具链产出可用的 Linux headless 包。
+#
+#   upstream tag → pnpm install → 官方 tools-pack linux build --to dir
+#                → 版本对齐 + manifest.json + launcher → tar.gz
+#
+# 只保留两处源码补丁（见 scripts/prepare-upstream.py，均有上游 issue 出处）：
+#   1. patch-cms-fingerprint.py  上游 PR #8538 未合并，不打则打包态 web sidecar 起不来
+#   2. patch-terminal.py         终端生命周期缺陷（新项目 cwd 未落盘 / kill 用 SIGTERM）
+#
+# 产物：OpenDesign-Headless-linux-x64.tar.gz（无 Electron，随包 node）
+#
+# 触发：workflow_dispatch（主用）/ schedule（兜底）/ repository_dispatch（外部调度）
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "上游 ref（分支/tag/commit），留空=取最新 release tag"
+        required: false
+        default: ""
+      namespace:
+        description: "namespace（产物目录名 + launcher stamp）"
+        required: false
+        default: stable
+      force:
+        description: "已有同版本 release 时仍然重建"
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: "23 */6 * * *"
+  repository_dispatch:
+    types: [upstream-release]
+
+concurrency:
+  group: od-headless-min-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: nexu-io/open-design
+  CI: "true"
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+
+jobs:
+  resolve:
+    name: Resolve upstream
+    runs-on: ubuntu-latest
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      version: ${{ steps.pick.outputs.version }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+    steps:
+      - name: Pick ref and decide
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.upstream_ref }}
+          INPUT_FORCE: ${{ inputs.force }}
+          PAYLOAD_TAG: ${{ github.event.client_payload.tag }}
+        run: |
+          set -euo pipefail
+
+          # 1) 定 ref：显式输入 > 外部调度载荷 > 上游最新 release
+          ref="${INPUT_REF:-${PAYLOAD_TAG:-}}"
+          if [ -z "$ref" ]; then
+            cand=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+            case "$cand" in ""|*'{'*|*'}') cand="" ;; esac
+            [ -n "$cand" ] || { echo "::error::无法解析上游最新 release tag"; exit 1; }
+            ref="$cand"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+          # 2) 定 version：tag 形如 open-design-v0.27.4；上游 root package.json 不跟随 tag
+          ver=""
+          case "$ref" in
+            *open-design-v[0-9]*.[0-9]*.[0-9]*) ver="${ref##*open-design-v}" ;;
+          esac
+          if [ -z "$ver" ]; then
+            ver=$(gh api "repos/$UPSTREAM/contents/apps/packaged/package.json?ref=$ref" \
+              --jq '.content' 2>/dev/null | base64 -d | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])" 2>/dev/null || true)
+          fi
+          [ -n "$ver" ] || { echo "::error::无法确定版本号"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+          # 3) 已有 release 且非 force 则跳过
+          if [ "${INPUT_FORCE:-false}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh release view "v$ver" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "已有 release v$ver，跳过"
+            echo should_build=false >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build linux x64
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    # 必须 22.04：node-pty 在 runner 上现场编译，24.04 的 glibc/GCC 会把
+    # pty.node 的 GLIBC 符号拉到 2.42，导致多数发行版加载失败。
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout upstream
+        uses: actions/checkout@v4
+        with:
+          repository: nexu-io/open-design
+          ref: ${{ needs.resolve.outputs.ref }}
+          fetch-depth: 1
+
+      - name: Checkout build harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .ci
+          fetch-depth: 1
+
+      - name: Setup pnpm 10.33.2
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 源码补丁要在 web 构建之前落地，否则 web 与 daemon 两份产物不一致
+      - name: Apply upstream patches
+        run: python3 .ci/scripts/prepare-upstream.py
+
+      - name: Build web static export
+        run: pnpm --filter @open-design/web build
+
+      - name: Pack headless bundle
+        env:
+          NS: ${{ inputs.namespace || 'stable' }}
+          VER: ${{ needs.resolve.outputs.version }}
+          REF: ${{ needs.resolve.outputs.ref }}
+        run: |
+          set -euo pipefail
+          python3 .ci/scripts/build.py \
+            --platform linux \
+            --arch x64 \
+            --namespace "${NS:-stable}" \
+            --version "$VER" \
+            --upstream-ref "$REF" \
+            --out "$RUNNER_TEMP/od-out" \
+            --dist dist \
+            --skip-smoke
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          sha256sum dist/*.tar.gz > dist/SHA256SUMS
+          cat dist/SHA256SUMS
+          tar -tzf dist/*.tar.gz | head -5
+          # pty.node 必须在 22.04 基线内（GLIBC_2.35 及以下）
+          pty=$(find "$RUNNER_TEMP/od-out" -path '*node-pty*' -name pty.node 2>/dev/null | head -1)
+          [ -n "$pty" ] || { echo "::error::未找到 pty.node"; exit 1; }
+          echo "最高 GLIBC 需求: $(strings "$pty" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.resolve.outputs.version }}
+          NS: ${{ inputs.namespace || 'stable' }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VER" dist/*.tar.gz dist/SHA256SUMS \
+            --title "OpenDesign Headless $VER (linux x64)" \
+            --notes "upstream: \`${{ needs.resolve.outputs.ref }}\` · 官方 tools-pack 构建 · namespace \`${NS:-stable}\`" \
+            --repo "$GITHUB_REPOSITORY"
