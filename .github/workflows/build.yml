@@ -165,11 +165,20 @@ jobs:
           ls -lh dist/
           sha256sum dist/*.tar.gz > dist/SHA256SUMS
           cat dist/SHA256SUMS
-          tar -tzf dist/*.tar.gz | head -5
-          # pty.node 必须在 22.04 基线内（GLIBC_2.35 及以下）
-          pty=$(find "$RUNNER_TEMP/od-out" -path '*node-pty*' -name pty.node 2>/dev/null | head -1)
-          [ -n "$pty" ] || { echo "::error::未找到 pty.node"; exit 1; }
-          echo "最高 GLIBC 需求: $(strings "$pty" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"
+          # 不要把 tar 直接管进 head：head 提前关闭管道会让 tar 收到 SIGPIPE，
+          # 配合 pipefail 会让整步误判失败。
+          tar -tzf dist/*.tar.gz > /tmp/tar-list.txt
+          head -5 /tmp/tar-list.txt
+          grep -q 'manifest.json' /tmp/tar-list.txt || { echo "::error::包内缺 manifest.json"; exit 1; }
+          # pty.node：只认 Linux 现场编译的那个（prebuilds 里有 darwin/win32 同名文件）
+          pty=$(find "$RUNNER_TEMP/od-out" -name pty.node -path '*node-pty/build/Release*' 2>/dev/null | head -1)
+          [ -n "$pty" ] || { echo "::error::未找到 Linux pty.node"; exit 1; }
+          echo "pty: $pty"
+          strings "$pty" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1 > /tmp/glibc-max.txt || true
+          echo "pty 最高 GLIBC 需求: $(cat /tmp/glibc-max.txt)"
+          if [ -s /tmp/glibc-max.txt ] && [ "$(sed 's/GLIBC_//' /tmp/glibc-max.txt)" \> "2.35" ]; then
+            echo "::error::pty.node 的 GLIBC 需求超出 22.04 基线"; exit 1
+          fi
 
       - name: Publish release
         env:
