@@ -1,3 +1,8 @@
+> **已合并（2026-12-13）**：本仓库的最小 headless 流水线已并入
+> [`240xu/opendesign-linux`](https://github.com/240xu/opendesign-linux)（`build-headless.yml`
+> + `scripts/`，来源 commit `261662b`）。本仓库归档为只读；后续构建与发布请在
+> opendesign-linux 进行。归档保留历史 release（`v0.27.4` 的产物仍可下载）。
+
 # OpenDesign Headless — minimal Linux build
 
 用一个仓库、一条工作流，把官方 OpenDesign（`nexu-io/open-design`）打成**可用的 Linux headless 包**。
